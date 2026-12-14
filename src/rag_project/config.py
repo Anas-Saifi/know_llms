@@ -1,0 +1,77 @@
+"""Central configuration for the RAG core and the FastAPI backend.
+
+Values come from environment variables (or a ``.env`` file at the project
+root). Nothing here is instantiated at import time beyond the ``Settings``
+class definition; heavy clients (LLM, embeddings, Chroma, BM25) are built
+lazily by ``retrieval``/``agent`` on first use.
+"""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = PACKAGE_DIR.parents[1]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(PROJECT_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # --- Providers ------------------------------------------------------- #
+    openrouter_api_key: Optional[str] = None
+    cohere_api_key: Optional[str] = None
+    chat_model: str = "meta/muse-ember-1.1:free"
+    embedding_model: str = "nvidia/nemotron-3.5-embed-8b:free"
+    judge_model: str = "nvidia/nemotron-3-ultra-550b:free"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    rerank_top_n: int = 8
+
+    # --- Corpus / retrieval artifacts ------------------------------------ #
+    chroma_dir: Path = PACKAGE_DIR / "db_v4" / "chroma"
+    state_pkl: Optional[Path] = None  # resolved by `resolved_state_pkl`
+
+    # --- Backend ---------------------------------------------------------- #
+    database_url: str = f"sqlite+aiosqlite:///{PROJECT_ROOT / 'data' / 'app.db'}"
+    cors_origins: str = "http://localhost:3000"
+    history_limit: int = 20  # messages replayed into the graph per turn
+    guest_rate_limit_per_minute: int = 10
+    auth_rate_limit_per_minute: int = 60
+    max_concurrent_generations: int = 4
+    trust_proxy_headers: bool = False  # honor X-Forwarded-For for rate limiting
+
+    # --- Clerk auth -------------------------------------------------------- #
+    clerk_jwks_url: Optional[str] = None
+    clerk_issuer: Optional[str] = None
+    clerk_audience: Optional[str] = None
+    clerk_secret_key: Optional[str] = None
+    # Local-development escape hatch: when set, authenticated endpoints act
+    # as this user without a token. Never set this in production.
+    dev_user_id: Optional[str] = None
+
+    @property
+    def resolved_state_pkl(self) -> Path:
+        if self.state_pkl is not None:
+            return Path(self.state_pkl)
+        with_sources = PROJECT_ROOT / "state_with_sources.pkl"
+        if with_sources.exists():
+            return with_sources
+        return PROJECT_ROOT / "state.pkl"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def clerk_configured(self) -> bool:
+        return bool(self.clerk_jwks_url and self.clerk_issuer)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
