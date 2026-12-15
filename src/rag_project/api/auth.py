@@ -5,6 +5,7 @@ claim). Clients never supply a user ID directly. Saved-chat endpoints use
 :func:`get_current_user_id`; guest endpoints need no dependency at all.
 """
 
+import inspect
 import logging
 from typing import Optional
 
@@ -31,7 +32,15 @@ class TokenVerifier:
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Authentication is not configured (set CLERK_JWKS_URL and CLERK_ISSUER)",
                 )
-            self._jwk_client = jwt.PyJWKClient(self.jwks_url, cache_lifespan=3600)
+            # PyJWT renamed the cache TTL param across versions
+            # (cache_lifespan -> lifespan); pass whichever this version takes.
+            params = inspect.signature(jwt.PyJWKClient.__init__).parameters
+            kwargs = {}
+            if "lifespan" in params:
+                kwargs["lifespan"] = 3600
+            elif "cache_lifespan" in params:
+                kwargs["cache_lifespan"] = 3600
+            self._jwk_client = jwt.PyJWKClient(self.jwks_url, **kwargs)
         return self._jwk_client
 
     def verify(self, token: str) -> str:
