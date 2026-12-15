@@ -7,7 +7,7 @@ saves the conversation and syncs chat history across devices.
 
 - **Backend:** FastAPI + LangGraph (async, token-streaming over SSE)
 - **Frontend:** Next.js (App Router) + Tailwind v4 + shadcn/ui, in `frontend/`
-- **Retrieval:** multi-query expansion → hybrid dense (Chroma) + BM25 →
+- **Retrieval:** multi-query expansion → hybrid dense (Pinecone) + BM25 →
   reciprocal-rank fusion → Cohere rerank (top 8)
 - **Evaluation:** DeepEval harness over 85 cases / 107 turns — see
   [Evaluation](#evaluation) and the report linked from the sidebar
@@ -15,15 +15,17 @@ saves the conversation and syncs chat history across devices.
 ## Quick start
 
 Prerequisites: Python ≥ 3.12 with [uv](https://docs.astral.sh/uv/), Node 20+,
-and API keys for [OpenRouter](https://openrouter.ai) and
-[Cohere](https://cohere.com). A Clerk application is only needed for saved
+and API keys for [OpenRouter](https://openrouter.ai),
+[Cohere](https://cohere.com), and [Pinecone](https://pinecone.io) (a dense
+index whose dimension matches the embedding model — 4096 for the default;
+see `scripts/build_corpus.py`). A Clerk application is only needed for saved
 chats.
 
 ### 1. Backend
 
 ```bash
 uv sync
-cp .env.example .env     # fill in OPENROUTER_API_KEY, COHERE_API_KEY, Clerk vars
+cp .env.example .env     # fill in OPENROUTER_API_KEY, COHERE_API_KEY, PINECONE_*, Clerk vars
 uv run rag-api           # http://localhost:8000 (docs at /docs)
 ```
 
@@ -52,7 +54,10 @@ Backend (root `.env`):
 | `CLERK_SECRET_KEY` | No | Reserved for Clerk Backend API / webhooks; JWT verification uses JWKS |
 | `DATABASE_URL` | No | Defaults to SQLite at `data/app.db` (created on startup) |
 | `CORS_ORIGINS` | No | Defaults to `http://localhost:3000` |
-| `CHROMA_DIR`, `STATE_PKL` | No | Override corpus artifact locations (see below) |
+| `PINECONE_API_KEY` | Yes | Dense vector store (no SDK — queried over REST) |
+| `PINECONE_INDEX_HOST` | Yes | Index data-plane host, e.g. `https://<index>-<project>.svc.<env>.pinecone.io` (printed by `scripts/build_corpus.py`) |
+| `PINECONE_NAMESPACE` | No | Defaults to `papers` |
+| `CORPUS_PATH` | No | Local slim corpus (chunk texts + citations for BM25), defaults to `src/rag_project/corpus.jsonl` |
 | `DEV_USER_ID` | No | Local dev only: act as this user without a Clerk token — never in production |
 
 Frontend (`frontend/.env.local`): `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`
@@ -80,11 +85,11 @@ chunk metadata (title / citation / pages), not from the LLM.
 ### Retrieval pipeline
 
 1. **Multi-query:** the original query plus up to 5 LLM paraphrases
-2. **Hybrid search per query:** Chroma dense search (OpenAI-compatible
-   embeddings via OpenRouter, cosine, k=3) ensembled with BM25 (k=3),
-   weighted 0.7 / 0.3
-3. **RRF fusion** across queries, preferring chunks that carry citation
-   metadata
+2. **Hybrid search per query:** Pinecone dense search (OpenAI-compatible
+   embeddings via OpenRouter, cosine, top_k=3) ensembled with local BM25
+   over `corpus.jsonl` (k=3), weighted 0.7 / 0.3. If Pinecone is
+   unreachable the turn degrades to BM25-only instead of failing.
+3. **RRF fusion** across queries
 4. **Cohere rerank** to the top 8 chunks (falls back to fused results if
    reranking fails)
 
@@ -141,24 +146,22 @@ originate in the browser — and service bindings only work in server-side
 functions at runtime — no binding is declared; the backend is exposed
 publicly under `/api/*` instead of staying internal behind a proxy.
 Set the project env vars in Vercel (`OPENROUTER_API_KEY`, `COHERE_API_KEY`,
-`CLERK_ISSUER`, `CLERK_JWKS_URL`, `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, and
-`TRUST_PROXY_HEADERS=true` so guest rate limiting keys on the real client IP
+`PINECONE_API_KEY`, `PINECONE_INDEX_HOST`, `CLERK_ISSUER`, `CLERK_JWKS_URL`,
+`NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, and `TRUST_PROXY_HEADERS=true` so guest rate limiting keys on the real client IP
 behind Vercel's proxy). Locally, `vercel dev` from the repo root runs both
-services together. Deploying with the Vercel CLI from this machine
-(`vercel deploy`) uploads the local corpus artifacts; `.vercelignore` keeps
-the upload to what the two services need (everything except the runtime
-artifacts `state_with_sources.pkl` + `src/rag_project/db_v4/` listed there
-is still excluded from the backend function bundle by `excludeFiles` in
-`vercel.json`).
+services together. The runtime corpus is small and tracked
+(`src/rag_project/corpus.jsonl`, ~7 MB) while dense vectors live in
+Pinecone, so both CLI (`vercel deploy`) and Git-connected deployments work;
+`.vercelignore` / the backend function's `excludeFiles` keep the source
+PDFs and local data out of the upload/bundle.
 
 Caveats for a functional deployment:
 
-- The **corpus artifacts are gitignored**, so a Git-based deployment
-  won't contain `state_with_sources.pkl` / the Chroma `db_v4` index —
-  provide them via `STATE_PKL` / `CHROMA_DIR` external storage or
-  `GET /ready` fails and chat streams error. Eval/notebook-only packages
-  (`deepeval`, `unstructured`, …) live in the optional `tools` extra and
-  are not installed by Vercel.
+- Set `PINECONE_API_KEY` and `PINECONE_INDEX_HOST` in the Vercel project
+  env (the index must be populated — run `scripts/build_corpus.py` once).
+  Without them the backend degrades to BM25-only. Eval/notebook-only
+  packages (`deepeval`, `unstructured`, …) live in the optional `tools`
+  extra and are not installed by Vercel.
 - On Vercel the default SQLite DB falls back to ephemeral `/tmp`
   storage — saved chats won't persist across instances. Set
   `DATABASE_URL` to an external database (install its driver, e.g.
@@ -194,20 +197,24 @@ recomputed metric. If you regenerate the report, re-copy the PDF into
 
 ## Corpus artifacts (fresh clones)
 
-Runtime artifacts are **gitignored** (large/binary) and must exist locally
-or be restored/rebuilt before chat will work:
+- `src/rag_project/corpus.jsonl` — **tracked** slim corpus (2,366 chunks:
+  text + source/title/pages/citation, no images), used for BM25 and for
+  hydrating Pinecone hits. Fresh clones get it via git.
+- Dense vectors live in **Pinecone** (external service). Populate/rebuild
+  the index with `uv run python scripts/build_corpus.py` (needs the legacy
+  chunk pickle — see below — plus `OPENROUTER_API_KEY` and `PINECONE_*` in
+  `.env`; it creates the index if missing, embeds in batches with
+  rate-limit backoff, and prints `PINECONE_INDEX_HOST` to configure).
+- `src/rag_project/final_arxiv_pdfs/` (source papers, gitignored) and
+  `data/app.db` (saved chats; recreated automatically on backend startup)
+  are local-only.
 
-- `state_with_sources.pkl` (chunk pickle read by BM25) — `STATE_PKL`
-- `src/rag_project/db_v4/chroma/` (Chroma index) — `CHROMA_DIR`
-- `src/rag_project/final_arxiv_pdfs/` (source papers)
-- `data/app.db` (saved chats; recreated automatically on backend startup)
-
-The notebooks in `src/rag_project/` document the pipeline: `fix.ipynb`
-downloads the arXiv papers and backfills chunk source/title/page/citation
-metadata, and `ingestion.ipynb` extracts images and builds the Chroma
-index (install their dependencies with `uv sync --extra tools`). Secrets
-(`.env*`) and these artifacts are covered by `.gitignore` — see
-`.env.example` for the template.
+The notebooks in `src/rag_project/` document the legacy pipeline that
+produced the chunk pickle: `fix.ipynb` downloads the arXiv papers and
+backfills chunk source/title/page/citation metadata, and
+`ingestion.ipynb` built the old Chroma index (install their dependencies
+with `uv sync --extra tools`). Secrets (`.env*`) are covered by
+`.gitignore` — see `.env.example` for the template.
 
 ## CLI
 
@@ -229,8 +236,11 @@ src/rag_project/
   services/                 Chat streaming orchestration + rate limiting
   evaluation_pipeline.py    DeepEval evaluation harness
   eval_dataset.json         85 evaluation cases / 107 turns
-  ingestion.ipynb           Indexing: state_with_sources.pkl → Chroma db_v4
+  corpus.jsonl              Slim runtime corpus (texts + citations, tracked)
+  ingestion.ipynb           Legacy: Chroma indexing (superseded by scripts/)
   fix.ipynb                 Paper download + source/citation backfill
+scripts/
+  build_corpus.py           corpus.jsonl + Pinecone index builder
 frontend/
   app/                      Routes: chat home, /sign-in, /sign-up
   components/chat/          Shell, sidebar, header, message list, composer

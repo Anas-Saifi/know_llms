@@ -27,9 +27,9 @@ async def ready(request: Request):
         checks["database"] = f"error: {type(exc).__name__}"
 
     try:
-        from ...retrieval import get_bundle
+        from ...retrieval import get_corpus
 
-        await asyncio.to_thread(get_bundle)
+        await asyncio.to_thread(get_corpus)
         checks["retrieval"] = "ok"
     except Exception as exc:
         checks["retrieval"] = f"error: {type(exc).__name__}: {exc}"

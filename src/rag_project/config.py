@@ -43,9 +43,15 @@ class Settings(BaseSettings):
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     rerank_top_n: int = 8
 
-    # --- Corpus / retrieval artifacts ------------------------------------ #
-    chroma_dir: Path = PACKAGE_DIR / "db_v4" / "chroma"
-    state_pkl: Optional[Path] = None  # resolved by `resolved_state_pkl`
+    # --- Corpus / retrieval ------------------------------------------------ #
+    # Dense vectors live in Pinecone; chunk texts + citation metadata live in
+    # the local slim corpus (corpus.jsonl) used for BM25 and hydration.
+    pinecone_api_key: Optional[str] = None
+    # e.g. https://<index>-<project>.svc.<env>.pinecone.io (from
+    # scripts/build_corpus.py output or the Pinecone console)
+    pinecone_index_host: Optional[str] = None
+    pinecone_namespace: str = "papers"
+    corpus_path: Path = PACKAGE_DIR / "corpus.jsonl"
 
     # --- Backend ---------------------------------------------------------- #
     database_url: str = Field(default_factory=_default_database_url)
@@ -64,15 +70,6 @@ class Settings(BaseSettings):
     # Local-development escape hatch: when set, authenticated endpoints act
     # as this user without a token. Never set this in production.
     dev_user_id: Optional[str] = None
-
-    @property
-    def resolved_state_pkl(self) -> Path:
-        if self.state_pkl is not None:
-            return Path(self.state_pkl)
-        with_sources = PROJECT_ROOT / "state_with_sources.pkl"
-        if with_sources.exists():
-            return with_sources
-        return PROJECT_ROOT / "state.pkl"
 
     @property
     def cors_origin_list(self) -> list[str]:

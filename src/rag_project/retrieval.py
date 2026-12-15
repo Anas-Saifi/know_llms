@@ -1,35 +1,42 @@
-"""Hybrid retrieval: multi-query -> dense+BM25 ensemble -> RRF -> Cohere rerank.
+"""Hybrid retrieval: multi-query -> Pinecone dense + local BM25 -> RRF -> Cohere rerank.
 
-All heavy objects (embeddings, Chroma store, BM25 index, reranker, chat
-model) are built lazily on first use via :func:`get_bundle`, so importing
-this module is cheap and does not require API keys or corpus artifacts.
+Dense vectors live in Pinecone (queried over REST via httpx — no SDK, keeping
+the deployment bundle small); chunk texts and citation metadata live in the
+local slim corpus (``corpus.jsonl``, produced by ``scripts/build_corpus.py``)
+used for BM25 and for hydrating dense hits. Per query, dense (Pinecone,
+top_k=3) and BM25 (top_k=3) results are fused with a 0.7/0.3 weighted
+reciprocal-rank score, mirroring the previous EnsembleRetriever setup; the
+per-query lists are then RRF-fused across query variations and reranked to
+the top 8. A Pinecone outage degrades to BM25-only instead of failing the
+turn. All heavy objects are built lazily on first use, so importing this
+module is cheap and does not require API keys or corpus artifacts.
 """
 
 import asyncio
-import hashlib
+import json
 import logging
-import pickle
+import re
+import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-from langchain_chroma import Chroma
-from langchain_cohere import CohereRerank
-from langchain_community.retrievers import BM25Retriever
-from langchain_core.documents import Document
+import httpx
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from pydantic import BaseModel, Field
+from rank_bm25 import BM25Okapi
 
 from .config import get_settings
 
-try:  # LangChain 1.x split retrievers into langchain-classic.
-    from langchain_classic.retrievers import EnsembleRetriever
-except ImportError:  # pragma: no cover
-    from langchain_core.retrievers import EnsembleRetriever  # type: ignore
-
 logger = logging.getLogger(__name__)
+
+DENSE_K = 3
+BM25_K = 3
+DENSE_WEIGHT = 0.7
+BM25_WEIGHT = 0.3
+RRF_K = 60
 
 
 class MultiQueryOutput(BaseModel):
@@ -37,13 +44,18 @@ class MultiQueryOutput(BaseModel):
 
 
 @dataclass
-class RetrievalBundle:
-    ensemble_retriever: EnsembleRetriever
-    reranker: CohereRerank
+class Corpus:
+    """Local chunk texts + citation metadata, indexed by chunk_id."""
+
+    docs: dict  # chunk_id -> {"text", "source", "title", "pages", "citation"}
+    order: list  # chunk_ids in corpus order (aligned with bm25 index rows)
+    bm25: BM25Okapi
 
 
-_bundle: Optional[RetrievalBundle] = None
+_corpus: Optional[Corpus] = None
+_corpus_lock = threading.Lock()
 _chat_llm: Optional[ChatOpenAI] = None
+_embeddings: Optional[OpenAIEmbeddings] = None
 
 
 def get_chat_llm() -> ChatOpenAI:
@@ -65,76 +77,148 @@ def get_chat_llm() -> ChatOpenAI:
 
 
 def _embedding_model() -> OpenAIEmbeddings:
-    settings = get_settings()
-    if not settings.openrouter_api_key:
-        raise RuntimeError(
-            "OPENROUTER_API_KEY is not configured; set it in the environment or .env"
+    global _embeddings
+    if _embeddings is None:
+        settings = get_settings()
+        if not settings.openrouter_api_key:
+            raise RuntimeError(
+                "OPENROUTER_API_KEY is not configured; set it in the environment or .env"
+            )
+        _embeddings = OpenAIEmbeddings(
+            model=settings.embedding_model,
+            base_url=settings.openrouter_base_url,
+            api_key=settings.openrouter_api_key,
+            check_embedding_ctx_length=False,
         )
-    return OpenAIEmbeddings(
-        model=settings.embedding_model,
-        base_url=settings.openrouter_base_url,
-        api_key=settings.openrouter_api_key,
-        check_embedding_ctx_length=False,
-    )
+    return _embeddings
 
 
-def _load_bm25_retriever() -> BM25Retriever:
-    """Build the BM25 index from the chunk pickle, preserving citation metadata."""
+def _tokenize(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def get_corpus() -> Corpus:
+    """Load corpus.jsonl and build the in-memory BM25 index (once, lazily)."""
+    global _corpus
+    if _corpus is not None:
+        return _corpus
+    with _corpus_lock:
+        if _corpus is not None:
+            return _corpus
+        settings = get_settings()
+        path = Path(settings.corpus_path)
+        docs: dict = {}
+        order: list = []
+        tokenized: list = []
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                cid = int(rec["chunk_id"])
+                docs[cid] = {
+                    "text": rec.get("text", ""),
+                    "source": str(rec.get("source", "")),
+                    "title": str(rec.get("title", "")),
+                    "pages": str(rec.get("pages", "")),
+                    "citation": str(rec.get("citation", "")),
+                }
+                order.append(cid)
+                tokenized.append(_tokenize(docs[cid]["text"]))
+        _corpus = Corpus(docs=docs, order=order, bm25=BM25Okapi(tokenized))
+        logger.info("loaded corpus: %d chunks from %s", len(docs), path)
+        return _corpus
+
+
+def _as_result_doc(chunk_id: int, corpus: Corpus) -> Optional[dict]:
+    rec = corpus.docs.get(chunk_id)
+    if rec is None:
+        return None
+    return {
+        "chunk_id": chunk_id,
+        "docs": rec["text"],
+        "title": rec["title"],
+        "citation": rec["citation"],
+        "pages": rec["pages"],
+    }
+
+
+def _pinecone_host() -> Optional[str]:
     settings = get_settings()
-    pkl_path = Path(settings.resolved_state_pkl)
-    with open(pkl_path, "rb") as fh:
-        state = pickle.load(fh)  # trusted local artifact produced by ingestion
-    docs = []
-    for i, d in enumerate(state["chunks"]):
-        m = d.metadata or {}
-        docs.append(
-            Document(
-                page_content=d.page_content,
-                metadata={
-                    "chunk_id": m.get("chunk_id", i),
-                    "source": str(m.get("source", "")),
-                    "title": str(m.get("title", "")),
-                    "pages": str(m.get("pages", "")),
-                    "citation": str(m.get("citation", "")),
+    host = settings.pinecone_index_host
+    if not host:
+        return None
+    host = host.strip().rstrip("/")
+    return host if host.startswith("http") else f"https://{host}"
+
+
+async def _dense_topk(query: str, corpus: Corpus) -> List[dict]:
+    """Pinecone dense search (top_k=DENSE_K), hydrated from the local corpus.
+
+    Returns [] on any failure (missing config, embedding/Pinecone errors) so
+    the caller degrades to BM25-only instead of failing the turn.
+    """
+    settings = get_settings()
+    host = _pinecone_host()
+    if not host or not settings.pinecone_api_key:
+        logger.warning("pinecone not configured (PINECONE_INDEX_HOST / PINECONE_API_KEY); BM25-only")
+        return []
+    try:
+        vector = await asyncio.to_thread(_embedding_model().embed_query, query)
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                f"{host}/query",
+                headers={"Api-Key": settings.pinecone_api_key, "Content-Type": "application/json"},
+                json={
+                    "namespace": settings.pinecone_namespace,
+                    "topK": DENSE_K,
+                    "vector": vector,
+                    "includeMetadata": True,
                 },
             )
-        )
-    retriever = BM25Retriever.from_documents(documents=docs)
-    retriever.k = 3
-    return retriever
+            resp.raise_for_status()
+            matches = resp.json().get("matches") or []
+    except Exception as exc:
+        logger.warning("pinecone dense search failed, BM25-only: %s", exc)
+        return []
+    results = []
+    for m in matches:
+        cid = (m.get("metadata") or {}).get("chunk_id", m.get("id"))
+        try:
+            doc = _as_result_doc(int(cid), corpus)
+        except (TypeError, ValueError):
+            continue
+        if doc is not None:
+            results.append(doc)
+    return results
 
 
-def get_bundle() -> RetrievalBundle:
-    global _bundle
-    if _bundle is not None:
-        return _bundle
-    settings = get_settings()
-    if not settings.openrouter_api_key:
-        raise RuntimeError(
-            "OPENROUTER_API_KEY is not configured; set it in the environment or .env"
-        )
-    db = Chroma(
-        collection_name="rag",
-        persist_directory=str(settings.chroma_dir),
-        embedding_function=_embedding_model(),
-        collection_metadata={"hnsw:space": "cosine"},
-    )
-    dense_retriever = db.as_retriever(search_kwargs={"k": 3})
-    bm25_retriever = _load_bm25_retriever()
-    ensemble = EnsembleRetriever(
-        retrievers=[dense_retriever, bm25_retriever], weights=[0.7, 0.3]
-    )
-    reranker_kwargs = {}
-    if settings.cohere_api_key:
-        reranker_kwargs["cohere_api_key"] = settings.cohere_api_key
-    reranker = CohereRerank(
-        model="rerank-v3.5", top_n=settings.rerank_top_n, **reranker_kwargs
-    )
-    _bundle = RetrievalBundle(ensemble_retriever=ensemble, reranker=reranker)
-    return _bundle
+def _bm25_topk(query: str, corpus: Corpus) -> List[dict]:
+    scores = corpus.bm25.get_scores(_tokenize(query))
+    top_idx = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:BM25_K]
+    results = []
+    for i in top_idx:
+        doc = _as_result_doc(corpus.order[i], corpus)
+        if doc is not None:
+            results.append(doc)
+    return results
 
 
-_MULTI_QUERY_PROMPT = ChatPromptTemplate.from_messages(
+def _weighted_fuse(ranked_lists: List[List[dict]], weights: List[float]) -> List[dict]:
+    """Weighted reciprocal-rank fusion (mirrors the old EnsembleRetriever)."""
+    scores: dict = defaultdict(float)
+    by_id: dict = {}
+    for docs, weight in zip(ranked_lists, weights):
+        for rank, d in enumerate(docs):
+            cid = d["chunk_id"]
+            scores[cid] += weight / (RRF_K + rank + 1)
+            by_id.setdefault(cid, d)
+    ranked = sorted(scores, key=scores.get, reverse=True)
+    return [by_id[c] for c in ranked]
+
+
+_MULTi_QUERY_PROMPT = ChatPromptTemplate.from_messages(
     [
         (
             "system",
@@ -151,7 +235,7 @@ async def multi_query(query: str) -> List[str]:
     """LLM paraphrases of the query. Falls back to [] (original only) on failure."""
     try:
         chain = (
-            _MULTI_QUERY_PROMPT
+            _MULTi_QUERY_PROMPT
             | get_chat_llm().with_structured_output(MultiQueryOutput)
         ).with_retry(stop_after_attempt=3, wait_exponential_jitter=True)
         response = await chain.ainvoke({"query": query})
@@ -174,55 +258,50 @@ def build_query_variations(query: str, variations: List[str]) -> List[str]:
     return queries
 
 
-async def hybrid_search(query_variations: List[str]) -> List[List[Document]]:
-    bundle = get_bundle()
-    results: List[List[Document]] = []
+async def hybrid_search(query_variations: List[str]) -> List[List[dict]]:
+    corpus = get_corpus()
+    results: List[List[dict]] = []
     for query in query_variations:
-        # Ensemble/BM25 invoke is sync CPU+network work; keep it off the loop.
-        chunks = await asyncio.to_thread(bundle.ensemble_retriever.invoke, query)
-        results.append(list(chunks))
+        dense = await _dense_topk(query, corpus)
+        bm25 = await asyncio.to_thread(_bm25_topk, query, corpus)
+        results.append(_weighted_fuse([dense, bm25], [DENSE_WEIGHT, BM25_WEIGHT]))
     return results
 
 
-def _doc_key(doc: Document):
-    cid = (doc.metadata or {}).get("chunk_id")
-    if cid is not None:
-        return ("chunk", cid)
-    digest = hashlib.sha256(doc.page_content.encode("utf-8", "ignore")).hexdigest()[:16]
-    return ("text", digest)
-
-
-def rrf_fuse(result_lists, k: int = 60) -> List[Document]:
-    scores = defaultdict(float)
-    by_id = {}
+def rrf_fuse(result_lists: List[List[dict]], k: int = RRF_K) -> List[dict]:
+    scores: dict = defaultdict(float)
+    by_id: dict = {}
     for docs in result_lists:
         for rank, d in enumerate(docs):
-            key = _doc_key(d)
-            scores[key] += 1 / (k + rank + 1)
-            # Prefer the copy carrying citation metadata (dense docs have it,
-            # and BM25 docs now preserve it too).
-            existing = by_id.get(key)
-            if existing is None or _citation_score(d) > _citation_score(existing):
-                by_id[key] = d
+            cid = d["chunk_id"]
+            scores[cid] += 1 / (k + rank + 1)
+            by_id.setdefault(cid, d)
     ranked = sorted(scores, key=scores.get, reverse=True)
     return [by_id[c] for c in ranked]
 
 
-def _citation_score(doc: Document) -> int:
-    m = doc.metadata or {}
-    return sum(1 for f in ("citation", "title", "pages") if m.get(f))
-
-
-async def reranker(retrieved_docs, query):
-    bundle = get_bundle()
-    return await asyncio.to_thread(
-        bundle.reranker.compress_documents, retrieved_docs, query
-    )
-
-
-def _meta_str(doc: Document, field: str) -> str:
-    value = (doc.metadata or {}).get(field)
-    return str(value) if value not in (None, "") else ""
+async def _cohere_rerank(docs: List[dict], query: str, top_n: int) -> List[dict]:
+    settings = get_settings()
+    if not settings.cohere_api_key:
+        return docs[:top_n]
+    async with httpx.AsyncClient(timeout=60) as client:
+        resp = await client.post(
+            "https://api.cohere.com/v2/rerank",
+            headers={
+                "Authorization": f"Bearer {settings.cohere_api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": "rerank-v3.5",
+                "query": query,
+                "documents": [d["docs"] for d in docs],
+                "top_n": top_n,
+            },
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+    ranked = sorted(results, key=lambda r: r.get("index", 0))
+    return [docs[r["index"]] for r in ranked if 0 <= r.get("index", -1) < len(docs)][:top_n]
 
 
 async def retrieval_pipeline_async(query: str) -> List[dict]:
@@ -237,16 +316,16 @@ async def retrieval_pipeline_async(query: str) -> List[dict]:
     fused = rrf_fuse(hybrid_chunks)
     settings = get_settings()
     try:
-        final_docs = await reranker(fused, query)
+        final_docs = await _cohere_rerank(fused, query, settings.rerank_top_n)
     except Exception as exc:  # reranker is optional polish; never fail the turn on it
         logger.warning("reranking failed, using fused results: %s", exc)
         final_docs = fused[: settings.rerank_top_n]
 
     final_context = []
     for doc in final_docs:
-        title = _meta_str(doc, "title")
-        citation = _meta_str(doc, "citation")
-        pages = _meta_str(doc, "pages")
+        title = doc.get("title") or ""
+        citation = doc.get("citation") or ""
+        pages = doc.get("pages") or ""
         source = [
             f"citation: {citation}" if citation else "citation: not available",
             f"title: {title}" if title else "title: not available",
@@ -254,8 +333,8 @@ async def retrieval_pipeline_async(query: str) -> List[dict]:
         ]
         final_context.append(
             {
-                "chunk_id": (doc.metadata or {}).get("chunk_id"),
-                "docs": doc.page_content,
+                "chunk_id": doc.get("chunk_id"),
+                "docs": doc.get("docs", ""),
                 "title": title,
                 "citation": citation,
                 "pages": pages,

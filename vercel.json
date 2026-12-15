@@ -8,7 +8,7 @@
       "functions": {
         "app.py": {
           "maxDuration": 60,
-          "excludeFiles": "{frontend/**,pdfs/**,eval_runs/**,src/rag_project/final_arxiv_pdfs/**,src/rag_project/db_v*/**,**/__pycache__/**,state.pkl,images_by_chunk.json,.env*}"
+          "excludeFiles": "{frontend/**,pdfs/**,eval_runs/**,src/rag_project/final_arxiv_pdfs/**,**/__pycache__/**,.env*}"
         }
       }
     },
