@@ -56,9 +56,10 @@ Backend (root `.env`):
 | `DEV_USER_ID` | No | Local dev only: act as this user without a Clerk token — never in production |
 
 Frontend (`frontend/.env.local`): `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`
-(from the Clerk dashboard) and `NEXT_PUBLIC_API_BASE_URL` (default
-`http://localhost:8000`). The Clerk secret key must never appear in
-frontend code.
+(from the Clerk dashboard) and `NEXT_PUBLIC_API_BASE_URL` (default:
+same-origin `""`, which is what Vercel's multi-service rewrites expect;
+set it to `http://localhost:8000` only for local dev against a separately
+running backend). The Clerk secret key must never appear in frontend code.
 
 ## How it works
 
@@ -124,6 +125,47 @@ saved endpoints per user; generation concurrency is capped by a semaphore.
 - Markdown answers, expandable source citations, live stage indicator,
   Stop button, suggested prompts, dark/light themes, responsive layout
 
+## Deployment (Vercel)
+
+One Vercel project deploys both services from `vercel.json`:
+
+| Service | Root | Framework | Public paths |
+|---|---|---|---|
+| `app` | `.` | FastAPI (`app.py` shim → `rag_project.api.main:app`) | `/api/*`, `/health`, `/ready` |
+| `frontend` | `frontend/` | Next.js | everything else (`/(.*)` catch-all, last) |
+
+The browser calls the backend **same-origin** at `/api/*`, so
+`NEXT_PUBLIC_API_BASE_URL` must be **unset** in Vercel production (set it
+only for local dev against a separate backend). Because those calls
+originate in the browser — and service bindings only work in server-side
+functions at runtime — no binding is declared; the backend is exposed
+publicly under `/api/*` instead of staying internal behind a proxy.
+Set the project env vars in Vercel (`OPENROUTER_API_KEY`, `COHERE_API_KEY`,
+`CLERK_ISSUER`, `CLERK_JWKS_URL`, `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, and
+`TRUST_PROXY_HEADERS=true` so guest rate limiting keys on the real client IP
+behind Vercel's proxy). Locally, `vercel dev` from the repo root runs both
+services together. Deploying with the Vercel CLI from this machine
+(`vercel deploy`) uploads the local corpus artifacts; `.vercelignore` keeps
+the upload to what the two services need (everything except the runtime
+artifacts `state_with_sources.pkl` + `src/rag_project/db_v4/` listed there
+is still excluded from the backend function bundle by `excludeFiles` in
+`vercel.json`).
+
+Caveats for a functional deployment:
+
+- The **corpus artifacts are gitignored**, so a Git-based deployment
+  won't contain `state_with_sources.pkl` / the Chroma `db_v4` index —
+  provide them via `STATE_PKL` / `CHROMA_DIR` external storage or
+  `GET /ready` fails and chat streams error. Eval/notebook-only packages
+  (`deepeval`, `unstructured`, …) live in the optional `tools` extra and
+  are not installed by Vercel.
+- On Vercel the default SQLite DB falls back to ephemeral `/tmp`
+  storage — saved chats won't persist across instances. Set
+  `DATABASE_URL` to an external database (install its driver, e.g.
+  `asyncpg` for Postgres) for durable history.
+- The backend function's `maxDuration` is 60 s (see `vercel.json`),
+  sized for long streaming answers.
+
 ## Evaluation
 
 `src/rag_project/evaluation_pipeline.py` scores the agent with DeepEval
@@ -133,6 +175,7 @@ conversation completeness) plus deterministic checks (validation
 accuracy, keyword recall, latency):
 
 ```bash
+uv sync --extra tools   # evaluation/notebook deps are an optional extra
 uv run python -m rag_project.evaluation_pipeline --out eval_runs/run1
 # useful flags: --metrics faithfulness,correctness | --limit 10 | --tag multi_turn
 #               --from-results eval_runs/run1/graph_outputs.jsonl | --judge-model <model>
@@ -162,8 +205,9 @@ or be restored/rebuilt before chat will work:
 The notebooks in `src/rag_project/` document the pipeline: `fix.ipynb`
 downloads the arXiv papers and backfills chunk source/title/page/citation
 metadata, and `ingestion.ipynb` extracts images and builds the Chroma
-index. Secrets (`.env*`) and these artifacts are covered by `.gitignore`
-— see `.env.example` for the template.
+index (install their dependencies with `uv sync --extra tools`). Secrets
+(`.env*`) and these artifacts are covered by `.gitignore` — see
+`.env.example` for the template.
 
 ## CLI
 

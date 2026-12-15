@@ -1,0 +1,20 @@
+# Upload ignores for CLI deployments (`vercel deploy` from this machine).
+# Mirrors the function-bundle excludes in vercel.json: keep the upload to
+# what the two services actually need, including the runtime corpus
+# artifacts (state_with_sources.pkl + src/rag_project/db_v4/).
+.venv/
+.git/
+.vercel/
+pdfs/
+eval_runs/
+data/
+db_v3/
+state.pkl
+images_by_chunk.json
+missing_chunks.txt
+graph.png
+src/rag_project/final_arxiv_pdfs/
+src/rag_project/db/chroma/
+src/rag_project/db_v2/
+src/rag_project/db_v3/
+**/__pycache__/

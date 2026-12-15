@@ -6,14 +6,25 @@ class definition; heavy clients (LLM, embeddings, Chroma, BM25) are built
 lazily by ``retrieval``/``agent`` on first use.
 """
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parents[1]
+
+
+def _default_database_url() -> str:
+    # Vercel functions have an ephemeral, mostly read-only filesystem;
+    # /tmp is writable there (but data does not persist across instances).
+    # Set DATABASE_URL to an external database for durable production data.
+    if os.getenv("VERCEL"):
+        return "sqlite+aiosqlite:////tmp/know-llms.db"
+    return f"sqlite+aiosqlite:///{PROJECT_ROOT / 'data' / 'app.db'}"
 
 
 class Settings(BaseSettings):
@@ -37,7 +48,7 @@ class Settings(BaseSettings):
     state_pkl: Optional[Path] = None  # resolved by `resolved_state_pkl`
 
     # --- Backend ---------------------------------------------------------- #
-    database_url: str = f"sqlite+aiosqlite:///{PROJECT_ROOT / 'data' / 'app.db'}"
+    database_url: str = Field(default_factory=_default_database_url)
     cors_origins: str = "http://localhost:3000"
     history_limit: int = 20  # messages replayed into the graph per turn
     guest_rate_limit_per_minute: int = 10
