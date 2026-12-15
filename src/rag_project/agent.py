@@ -80,6 +80,10 @@ def get_llm() -> ChatOpenAI:
             )
         _llm = ChatOpenAI(
             model=settings.chat_model,
+            # Structured validation/rewrite and grounded generation must be
+            # deterministic: at the provider-default temperature the free
+            # models intermittently false-reject valid queries.
+            temperature=0,
             base_url=settings.openrouter_base_url,
             api_key=settings.openrouter_api_key,
         )
@@ -150,11 +154,44 @@ validation_prompt = ChatPromptTemplate.from_messages(
             "system",
             "You are a helpful assistant working for a rag application\n"
             "Your task is to validate the user's latest message (the last human message)\n"
-            "Only allow queries related to Large Language Models (LLMs) or Natural Language Processing(NLP)\n"
-            "Reject every other query\n"
-            f"If the query is not related to LLMs or NLP, respond with '{NOT_ALLOWED_MSG}' and store that inside the response\n"
+            "IN SCOPE (valid_query=true): questions about LLMs or NLP, including how their "
+            "components work — tokenization/BPE, transformers and attention, embeddings, "
+            "decoding/inference (temperature, sampling), training and fine-tuning (LoRA, RLHF), "
+            "evaluation/faithfulness, RAG, prompting, and NLP tasks (sentiment, translation, "
+            "summarization). A how-it-works question about such a component is in scope even "
+            "if it never repeats the words LLM/NLP.\n"
+            "OUT OF SCOPE (valid_query=false): cooking, sports, weather, personal advice, "
+            "creative writing, general science/history, pure math with no LLM/NLP connection, "
+            "and non-ML programming (web, databases, DevOps).\n"
+            "If the latest message mainly asks about LLMs/NLP but also contains a minor "
+            "unrelated side request, it is still IN SCOPE (valid_query=true)\n"
+            f"If the query is out of scope, store exactly '{NOT_ALLOWED_MSG}' in the response field\n"
             "The latest message can be a continuation of a previous valid query, "
             "so read the entire conversation first before making the decision\n",
+        ),
+        MessagesPlaceholder("messages"),
+    ]
+)
+
+# Second, independently-worded scope check used only to confirm a rejection:
+# a query is refused only if BOTH checks reject it. This guards against
+# single-sample false rejections from flaky free-tier models.
+validation_confirm_prompt = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "You are a strict scope classifier for an LLM/NLP rag application.\n"
+            "Decide ONLY whether the user's latest message (the last human message) is about "
+            "Large Language Models or Natural Language Processing, including how their "
+            "components work: tokenizers, transformers/attention, embeddings, decoding, "
+            "training/fine-tuning, evaluation, RAG, prompting, NLP tasks.\n"
+            "How-it-works questions about these components are IN scope even when phrased "
+            "generically. Read the whole conversation: a follow-up to an in-scope topic is "
+            "IN scope. A message whose main request is LLM/NLP with a minor side request "
+            "is IN scope.\n"
+            "Pure math, cooking, sports, weather, personal topics, creative writing, or "
+            "non-ML programming are OUT of scope.\n"
+            f"If OUT of scope, store exactly '{NOT_ALLOWED_MSG}' in the response field\n",
         ),
         MessagesPlaceholder("messages"),
     ]
@@ -203,6 +240,9 @@ llm_prompt = ChatPromptTemplate.from_messages(
             "Only generate the answer on the basis of the context\n"
             "If the context does not contain the answer, say you do not have information to answer that.\n"
             "Understand the context, then frame your response\n"
+            "If the context contains relevant information about the topic even if incomplete, "
+            "answer using it (noting limitations); only say you do not have information when "
+            "the context is entirely unrelated to the query\n"
             "Use the earlier conversation to resolve follow-up questions\n",
         ),
         MessagesPlaceholder("history"),
@@ -216,14 +256,21 @@ llm_prompt = ChatPromptTemplate.from_messages(
 
 
 async def validation_node(state):
-    chain = structured(validation_prompt, ValidationSchema)
-    res = await chain.ainvoke({"messages": trimmed(state["messages"])})
-    response = res.response
-    if not res.valid_query and not response:
-        response = NOT_ALLOWED_MSG
+    messages = trimmed(state["messages"])
+    res = await structured(validation_prompt, ValidationSchema).ainvoke({"messages": messages})
+    if not res.valid_query:
+        # Confirm the rejection with an independently-worded check; only a
+        # double rejection refuses the query (single false rejects happen).
+        confirm = await structured(validation_confirm_prompt, ValidationSchema).ainvoke(
+            {"messages": messages}
+        )
+        res = confirm if confirm.valid_query else res
+    if res.valid_query:
+        # Ignore any answer text the model stuffed into `response`.
+        return {"valid_query": True, "response": "", "source": ""}
     return {
-        "valid_query": res.valid_query,
-        "response": response or "",
+        "valid_query": False,
+        "response": res.response or NOT_ALLOWED_MSG,
         "source": "",
     }
 
