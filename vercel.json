@@ -8,7 +8,7 @@
       "functions": {
         "app.py": {
           "maxDuration": 60,
-          "excludeFiles": "{frontend/**,pdfs/**,eval_runs/**,data/**,db_v3/**,.venv/**,.git/**,src/rag_project/final_arxiv_pdfs/**,src/rag_project/db/chroma/**,src/rag_project/db_v2/**,src/rag_project/db_v3/**,**/__pycache__/**,state.pkl,images_by_chunk.json,missing_chunks.txt,graph.png,RAG_Evaluation_Report.pdf,.env,.env.*}"
+          "excludeFiles": "{frontend/**,pdfs/**,eval_runs/**,src/rag_project/final_arxiv_pdfs/**,src/rag_project/db_v*/**,**/__pycache__/**,state.pkl,images_by_chunk.json,.env*}"
         }
       }
     },

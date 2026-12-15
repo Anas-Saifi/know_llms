@@ -26,6 +26,7 @@ data/
 *.db-wal
 
 # Generated RAG artifacts (large/binary; rebuild via notebooks, do not commit)
+*.pkl
 images_by_chunk.json
 missing_chunks.txt
 graph.png

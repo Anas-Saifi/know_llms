@@ -5,6 +5,7 @@
 .venv/
 .git/
 .vercel/
+.env*
 pdfs/
 eval_runs/
 data/
