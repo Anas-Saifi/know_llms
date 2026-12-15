@@ -33,10 +33,6 @@ graph.png
 eval_runs/
 pdfs/
 src/rag_project/final_arxiv_pdfs/
-db_v3/
-src/rag_project/db/
-src/rag_project/db_v2/
-src/rag_project/db_v3/
 
 # Test / tool caches
 .pytest_cache/
