@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     # --- Providers ------------------------------------------------------- #
     openrouter_api_key: Optional[str] = None
     cohere_api_key: Optional[str] = None
-    chat_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    chat_model: str = "qwen/qwen4-35b-a3b"
     embedding_model: str = "nvidia/nemotron-3.5-embed-8b:free"
     judge_model: str = "nvidia/nemotron-3-ultra-550b:free"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
